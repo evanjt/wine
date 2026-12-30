@@ -27,6 +27,7 @@
 #include "devquery.h"
 #include "aqs.h"
 #include "devpkey.h"
+#include "propkey.h"
 
 #include "wine/debug.h"
 
@@ -561,6 +562,9 @@ static HRESULT device_watcher_create( HSTRING filter, IIterable_HSTRING *additio
         { DEVPKEY_DeviceInterface_Enabled, DEVPROP_STORE_SYSTEM, NULL },
         { DEVPKEY_Device_InstanceId, DEVPROP_STORE_SYSTEM, NULL },
     };
+    const DEVPROPCOMPKEY aep_default_props[] = {
+        { DEVPKEY_Device_FriendlyName, DEVPROP_STORE_SYSTEM, NULL },
+    };
     DEV_OBJECT_TYPE type = DevObjectTypeUnknown;
     DEVPROPCOMPKEY *prop_keys = NULL;
     struct aqs_expr *expr = NULL;
@@ -584,6 +588,9 @@ static HRESULT device_watcher_create( HSTRING filter, IIterable_HSTRING *additio
         type = kind_type[kind];
         if (kind == DeviceInformationKind_DeviceInterface)
             if (FAILED(hr = devpropcompkeys_init( &prop_keys, &prop_keys_len, device_iface_default_props, ARRAY_SIZE( device_iface_default_props ) )))
+                goto failed;
+        if (kind == DeviceInformationKind_AssociationEndpoint)
+            if (FAILED(hr = devpropcompkeys_init( &prop_keys, &prop_keys_len, aep_default_props, ARRAY_SIZE( aep_default_props ) )))
                 goto failed;
     }
     else FIXME( "Unknown DeviceInformationKind value: %u\n", kind );

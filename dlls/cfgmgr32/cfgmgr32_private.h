@@ -80,8 +80,11 @@ static inline const char *debugstr_device_interface( const struct device_interfa
 
 typedef LSTATUS (*enum_objects_cb)( HKEY hkey, const void *object, const WCHAR *path, UINT path_len, void *context );
 extern LSTATUS enum_device_interfaces( BOOL all, enum_objects_cb callback, void *context );
+extern LSTATUS enum_device_nodes( enum_objects_cb callback, void *context );
 
 extern LSTATUS init_device_interface( struct device_interface *iface, const WCHAR *name );
 extern LSTATUS open_device_interface_key( const struct device_interface *iface, REGSAM access, BOOL open, HKEY *hkey );
 extern LSTATUS enum_device_interface_property_keys( HKEY hkey, const struct device_interface *iface, DEVPROPKEY *buffer, ULONG *size );
 extern LSTATUS query_device_interface_property( HKEY hkey, const struct device_interface *iface, struct property *prop );
+extern LSTATUS get_device_object_properties( HKEY hkey, const WCHAR *path, const DEVPROPKEY *keys, ULONG keys_len,
+                                             ULONG *count, DEVPROPERTY **properties );

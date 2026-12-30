@@ -23,6 +23,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "winerror.h"
+#include "winreg.h"
 #include "winstring.h"
 #include "devpropdef.h"
 #include "devfiltertypes.h"
@@ -147,6 +148,13 @@ struct device_watcher_added_handler_data
     LONG devices_added;
 };
 
+struct aep_name_test_data
+{
+    BOOL first_found;
+    BOOL second_found;
+    HANDLE completed;
+};
+
 static void test_DeviceInformation_obj( int line, IDeviceInformation *info );
 static void device_watcher_added_callback( IInspectable *arg1, IInspectable *arg2, void *param )
 {
@@ -167,6 +175,140 @@ static ITypedEventHandler_DeviceWatcher_DeviceInformation *device_watcher_added_
 {
     return (ITypedEventHandler_DeviceWatcher_DeviceInformation *)inspectable_event_handler_create( &IID_ITypedEventHandler_DeviceWatcher_DeviceInformation,
                                                                                                    device_watcher_added_callback, data );
+}
+
+static BOOL set_aep_test_property( HKEY device, const WCHAR *path, DEVPROPTYPE type, const void *value, DWORD size )
+{
+    HKEY key;
+    BOOL ret = FALSE;
+
+    if (!RegCreateKeyExW( device, path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL ))
+    {
+        ret = !RegSetValueExW( key, NULL, 0, type, value, size );
+        RegCloseKey( key );
+    }
+    return ret;
+}
+
+static void aep_name_test_added_callback( IInspectable *arg1, IInspectable *arg2, void *param )
+{
+    static const WCHAR first_id[] = L"BluetoothLE#BluetoothLE#NAME_TEST_01-10:20:30:40:50:60";
+    static const WCHAR second_id[] = L"BluetoothLE#BluetoothLE#NAME_TEST_02-10:20:30:40:50:61";
+    static const WCHAR first_name[] = L"Synthetic BLE one";
+    static const WCHAR second_name[] = L"Synthetic BLE two";
+    struct aep_name_test_data *data = param;
+    IDeviceInformation *info;
+    HSTRING id = NULL, name = NULL;
+    HRESULT hr;
+
+    hr = IInspectable_QueryInterface( arg2, &IID_IDeviceInformation, (void **)&info );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    if (FAILED(hr)) return;
+    hr = IDeviceInformation_get_Id( info, &id );
+    ok( hr == S_OK, "get_Id failed, got hr %#lx\n", hr );
+    hr = IDeviceInformation_get_Name( info, &name );
+    ok( hr == S_OK, "get_Name failed, got hr %#lx\n", hr );
+    if (SUCCEEDED(hr) && id)
+    {
+        const WCHAR *id_str = WindowsGetStringRawBuffer( id, NULL );
+        const WCHAR *name_str = WindowsGetStringRawBuffer( name, NULL );
+
+        if (!wcscmp( id_str, first_id ))
+        {
+            data->first_found = TRUE;
+            ok( !wcscmp( name_str, first_name ), "first AEP name was %s\n", debugstr_w( name_str ) );
+        }
+        else if (!wcscmp( id_str, second_id ))
+        {
+            data->second_found = TRUE;
+            ok( !wcscmp( name_str, second_name ), "second AEP name was %s\n", debugstr_w( name_str ) );
+        }
+    }
+    WindowsDeleteString( name );
+    WindowsDeleteString( id );
+    IDeviceInformation_Release( info );
+}
+
+static ITypedEventHandler_DeviceWatcher_DeviceInformation *aep_name_test_handler_create( struct aep_name_test_data *data )
+{
+    return (ITypedEventHandler_DeviceWatcher_DeviceInformation *)inspectable_event_handler_create(
+        &IID_ITypedEventHandler_DeviceWatcher_DeviceInformation, aep_name_test_added_callback, data );
+}
+
+static void aep_name_test_completed_callback( IInspectable *arg1, IInspectable *arg2, void *param )
+{
+    struct aep_name_test_data *data = param;
+    SetEvent( data->completed );
+}
+
+static void test_DeviceInformation_aep_name( IDeviceInformationStatics2 *statics )
+{
+    static const WCHAR root[] = L"SYSTEM\\CurrentControlSet\\Enum\\WINE_AEP_NAME_TEST";
+    static const WCHAR instance_paths[][MAX_PATH] = {
+        L"SYSTEM\\CurrentControlSet\\Enum\\WINE_AEP_NAME_TEST\\Device\\0001",
+        L"SYSTEM\\CurrentControlSet\\Enum\\WINE_AEP_NAME_TEST\\Device\\0002",
+    };
+    static const WCHAR *ids[] = {
+        L"BluetoothLE#BluetoothLE#NAME_TEST_01-10:20:30:40:50:60",
+        L"BluetoothLE#BluetoothLE#NAME_TEST_02-10:20:30:40:50:61",
+    };
+    static const WCHAR *names[] = {L"Synthetic BLE one", L"Synthetic BLE two"};
+    static const WCHAR aep_id_key[] = L"Properties\\{3B2CE006-5E61-4FDE-BAB8-9B8AAC9B26DF}\\0008";
+    static const WCHAR protocol_key[] = L"Properties\\{3B2CE006-5E61-4FDE-BAB8-9B8AAC9B26DF}\\0005";
+    static const WCHAR address_key[] = L"Properties\\{A35996AB-11CF-4935-8B61-A6761081ECDF}\\000C";
+    static const WCHAR friendly_key[] = L"Properties\\{A45C254E-DF1C-4EFD-8020-67D146A850E0}\\000E";
+    static const WCHAR *addresses[] = {L"10:20:30:40:50:60", L"10:20:30:40:50:61"};
+    static const WCHAR filter_text[] = L"(System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\")";
+    static const GUID protocol = {0xbb7bb05e, 0x5972, 0x42b5, {0x94, 0xfc, 0x76, 0xea, 0xa7, 0x08, 0x4d, 0x49}};
+    struct aep_name_test_data data = {0};
+    ITypedEventHandler_DeviceWatcher_DeviceInformation *added;
+    ITypedEventHandler_DeviceWatcher_IInspectable *completed;
+    EventRegistrationToken added_token, completed_token;
+    IDeviceWatcher *watcher;
+    HSTRING filter;
+    HRESULT hr;
+
+    for (UINT i = 0; i < ARRAY_SIZE(ids); i++)
+    {
+        HKEY device;
+        if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, instance_paths[i], 0, NULL, 0, KEY_SET_VALUE, NULL, &device, NULL ))
+        {
+            win_skip( "unable to create synthetic AEP name fixture\n" );
+            RegDeleteTreeW( HKEY_LOCAL_MACHINE, root );
+            return;
+        }
+        ok( set_aep_test_property( device, aep_id_key, DEVPROP_TYPE_STRING, ids[i], (wcslen(ids[i]) + 1) * sizeof(WCHAR) ),
+            "failed to set AEP ID\n" );
+        ok( set_aep_test_property( device, protocol_key, DEVPROP_TYPE_GUID, &protocol, sizeof(protocol) ),
+            "failed to set AEP protocol ID\n" );
+        ok( set_aep_test_property( device, address_key, DEVPROP_TYPE_STRING, addresses[i],
+                                   (wcslen(addresses[i]) + 1) * sizeof(WCHAR) ), "failed to set AEP address\n" );
+        ok( set_aep_test_property( device, friendly_key, DEVPROP_TYPE_STRING, names[i], (wcslen(names[i]) + 1) * sizeof(WCHAR) ),
+            "failed to set AEP friendly name\n" );
+        RegCloseKey( device );
+    }
+
+    hr = WindowsCreateString( filter_text, wcslen(filter_text), &filter );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    hr = IDeviceInformationStatics2_CreateWatcher( statics, filter, NULL, DeviceInformationKind_AssociationEndpoint, &watcher );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    added = aep_name_test_handler_create( &data );
+    data.completed = CreateEventW( NULL, FALSE, FALSE, NULL );
+    completed = (ITypedEventHandler_DeviceWatcher_IInspectable *)inspectable_event_handler_create(
+        &IID_ITypedEventHandler_DeviceWatcher_IInspectable, aep_name_test_completed_callback, &data );
+    IDeviceWatcher_add_Added( watcher, added, &added_token );
+    IDeviceWatcher_add_EnumerationCompleted( watcher, completed, &completed_token );
+    hr = IDeviceWatcher_Start( watcher );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( !WaitForSingleObject( data.completed, 5000 ), "timed out waiting for AEP enumeration\n" );
+    ok( data.first_found && data.second_found, "did not receive both synthetic AEP identities and names\n" );
+    IDeviceWatcher_Stop( watcher );
+    IDeviceWatcher_Release( watcher );
+    ITypedEventHandler_DeviceWatcher_DeviceInformation_Release( added );
+    ITypedEventHandler_DeviceWatcher_IInspectable_Release( completed );
+    CloseHandle( data.completed );
+    WindowsDeleteString( filter );
+    RegDeleteTreeW( HKEY_LOCAL_MACHINE, root );
 }
 
 struct device_watcher_once_handler_data
@@ -876,6 +1018,7 @@ static void test_DeviceInformation( void )
     hr = IDeviceInformationStatics2_QueryInterface( device_info_statics2, &IID_IInspectable, (void **)&inspectable2 );
     ok( hr == S_OK, "got hr %#lx\n", hr );
     ok( inspectable == inspectable2, "got inspectable %p, inspectable2 %p\n", inspectable, inspectable2 );
+    test_DeviceInformation_aep_name( device_info_statics2 );
 
     hr = IDeviceInformationStatics2_CreateWatcher( device_info_statics2, NULL, NULL, DeviceInformationKind_AssociationEndpoint, &device_watcher );
     check_interface( device_watcher, &IID_IUnknown, TRUE );
