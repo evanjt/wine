@@ -19,6 +19,9 @@
 
 #include "private.h"
 
+#include "devquery.h"
+#include "devpkey.h"
+#include "propkey.h"
 #include "roapi.h"
 #include "wine/debug.h"
 
@@ -31,6 +34,7 @@ struct device_information
 
     IMap_HSTRING_IInspectable *properties;
     HSTRING id;
+    HSTRING name;
 };
 
 static inline struct device_information *impl_from_IDeviceInformation( IDeviceInformation *iface )
@@ -76,6 +80,7 @@ static ULONG WINAPI device_information_Release( IDeviceInformation *iface )
     {
         if (impl->properties) IMap_HSTRING_IInspectable_Release( impl->properties );
         WindowsDeleteString( impl->id );
+        WindowsDeleteString( impl->name );
         free( impl );
     }
 
@@ -110,8 +115,13 @@ static HRESULT WINAPI device_information_get_Id( IDeviceInformation *iface, HSTR
 
 static HRESULT WINAPI device_information_get_Name( IDeviceInformation *iface, HSTRING *name )
 {
-    FIXME( "iface %p, name %p stub!\n", iface, name );
-    return E_NOTIMPL;
+    struct device_information *impl = impl_from_IDeviceInformation( iface );
+
+    TRACE( "iface %p, name %p\n", iface, name );
+    if (!name) return E_POINTER;
+    *name = NULL;
+    if (!impl->name) return E_NOTIMPL;
+    return WindowsDuplicateString( impl->name, name );
 }
 
 static HRESULT WINAPI device_information_get_IsEnabled( IDeviceInformation *iface, boolean *value )
@@ -329,6 +339,7 @@ static const char *debugstr_DEV_OBJECT( const DEV_OBJECT *obj )
 HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **info )
 {
     struct device_information *impl;
+    const DEVPROPERTY *name;
     HRESULT hr;
 
     TRACE( "obj %s, info %p\n", debugstr_DEV_OBJECT( obj ), info );
@@ -345,6 +356,16 @@ HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **i
     if (FAILED(hr = WindowsCreateString( obj->pszObjectId, wcslen( obj->pszObjectId ), &impl->id )))
     {
         IMap_HSTRING_IInspectable_Release( impl->properties );
+        free( impl );
+        return hr;
+    }
+    name = DevFindProperty( (DEVPROPKEY *)&DEVPKEY_Device_FriendlyName, DEVPROP_STORE_SYSTEM, NULL,
+                            obj->cPropertyCount, obj->pProperties );
+    if (name && name->Type == DEVPROP_TYPE_STRING &&
+        FAILED(hr = WindowsCreateString( name->Buffer, wcslen( name->Buffer ), &impl->name )))
+    {
+        IMap_HSTRING_IInspectable_Release( impl->properties );
+        WindowsDeleteString( impl->id );
         free( impl );
         return hr;
     }

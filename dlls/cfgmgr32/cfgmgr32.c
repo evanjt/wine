@@ -20,6 +20,7 @@
 #include "cfgmgr32_private.h"
 #include "initguid.h"
 #include "devpkey.h"
+#include "propkey.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(setupapi);
 
@@ -715,15 +716,26 @@ static LSTATUS query_device_property( HKEY hkey, const struct device *dev, struc
     for (UINT i = 0; i < ARRAY_SIZE(device_properties); i++)
     {
         const struct property_desc *desc = device_properties + i;
+        LSTATUS err;
         if (memcmp( desc->key, &prop->key, sizeof(prop->key) )) continue;
         if (!desc->name) return query_property( hkey, L"Properties\\", desc->type, prop );
-        return query_named_property( hkey, desc->name, desc->type, prop );
+        err = query_named_property( hkey, desc->name, desc->type, prop );
+        if ((err != ERROR_FILE_NOT_FOUND && err != ERROR_NOT_FOUND) ||
+            memcmp( desc->key, &DEVPKEY_Device_FriendlyName, sizeof(prop->key) ))
+            return err;
+        return query_property( hkey, L"Properties\\", DEVPROP_TYPE_EMPTY, prop );
     }
 
     if (!memcmp( &DEVPKEY_Device_DeviceDesc, &prop->key, sizeof(prop->key.fmtid) ))
     {
         FIXME( "property %#lx not implemented\n", prop->key.pid - 1 );
         return ERROR_UNKNOWN_PROPERTY;
+    }
+    if (!memcmp( &PKEY_ItemNameDisplay, &prop->key, sizeof(prop->key) ))
+    {
+        struct property friendly = *prop;
+        friendly.key = DEVPKEY_Device_FriendlyName;
+        return query_device_property( hkey, dev, &friendly );
     }
 
     return query_property( hkey, L"Properties\\", DEVPROP_TYPE_EMPTY, prop );
@@ -787,6 +799,58 @@ static LSTATUS get_device_property_keys( HKEY root, const struct device *dev, DE
     err = enum_device_property_keys( hkey, dev, buffer, size );
     RegCloseKey( hkey );
 
+    return err;
+}
+
+LSTATUS get_device_object_properties( HKEY hkey, const WCHAR *path, const DEVPROPKEY *keys, ULONG keys_len,
+                                      ULONG *count, DEVPROPERTY **properties )
+{
+    struct device dev;
+    DEVPROPERTY *props = NULL;
+    ULONG i;
+    LSTATUS err;
+
+    *count = 0;
+    *properties = NULL;
+    if ((err = init_device( &dev, path ))) return err;
+    if (!(props = calloc( keys_len, sizeof(*props) )))
+    {
+        err = ERROR_OUTOFMEMORY;
+        goto done;
+    }
+    for (i = 0; i < keys_len; i++)
+    {
+        struct property prop;
+        DEVPROPTYPE type;
+        DWORD size = 0;
+
+        props[i].CompKey.Key = keys[i];
+        props[i].CompKey.Store = DEVPROP_STORE_SYSTEM;
+        init_property( &prop, &keys[i], &type, NULL, &size, TRUE );
+        if ((err = query_device_property( hkey, &dev, &prop )) == ERROR_NOT_FOUND)
+        {
+            props[i].Type = DEVPROP_TYPE_EMPTY;
+            continue;
+        }
+        if (err != ERROR_MORE_DATA) goto done;
+        props[i].Buffer = malloc( size );
+        if (!props[i].Buffer)
+        {
+            err = ERROR_OUTOFMEMORY;
+            goto done;
+        }
+        props[i].Type = type;
+        props[i].BufferSize = size;
+        prop.buffer = props[i].Buffer;
+        if ((err = query_device_property( hkey, &dev, &prop ))) goto done;
+    }
+    *count = keys_len;
+    *properties = props;
+    props = NULL;
+    err = ERROR_SUCCESS;
+
+done:
+    if (props) DevFreeObjectProperties( keys_len, props );
     return err;
 }
 
@@ -891,6 +955,11 @@ static LSTATUS enum_devices( const WCHAR *filter, const DEVPROPKEY *key, const W
 
     if (!err) callback( NULL, NULL, L"", 1, context );
     return err;
+}
+
+LSTATUS enum_device_nodes( enum_objects_cb callback, void *context )
+{
+    return enum_devices( NULL, NULL, NULL, TRUE, callback, context );
 }
 
 static CRITICAL_SECTION devnode_cs;

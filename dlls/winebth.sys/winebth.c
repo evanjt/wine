@@ -50,6 +50,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL( winebth );
 
 static DRIVER_OBJECT *driver_obj;
+static const GUID bluetooth_protocol_id = {0xbb7bb05e, 0x5972, 0x42b5, {0x94, 0xfc, 0x76, 0xea, 0xa7, 0x08, 0x4d, 0x49}};
 
 static DEVICE_OBJECT *bus_fdo, *bus_pdo, *device_auth;
 
@@ -1428,12 +1429,12 @@ static void bluetooth_device_set_properties( struct bluetooth_remote_device *dev
 {
     if (mask & WINEBLUETOOTH_DEVICE_PROPERTY_ADDRESS)
     {
-        WCHAR addr_str[18], aep_id[59];
+        WCHAR addr_str[18], aep_id[60];
         const WCHAR *connection;
         const BYTE *device_addr = device->props.address.rgBytes;
 
-        connection = device->bthle_symlink_name.Buffer ? L"BluetoothLE#BluetoothLE" : L"Bluetooth#Bluetooth";
-        swprintf( aep_id, ARRAY_SIZE( aep_id ), L"%s#%s%02x:%02x:%02x:%02x:%02x:%02x-%02x:%02x:%02x:%02x:%02x:%02x",
+        connection = device->bthle_symlink_name.Buffer ? L"BluetoothLE" : L"Bluetooth";
+        swprintf( aep_id, ARRAY_SIZE( aep_id ), L"%s#%s#%02x:%02x:%02x:%02x:%02x:%02x-%02x:%02x:%02x:%02x:%02x:%02x",
                   connection, connection, adapter_addr[0], adapter_addr[1], adapter_addr[2], adapter_addr[3],
                   adapter_addr[4], adapter_addr[5], device_addr[0], device_addr[1], device_addr[2], device_addr[3],
                   device_addr[4], device_addr[5] );
@@ -1453,6 +1454,30 @@ static void bluetooth_device_set_properties( struct bluetooth_remote_device *dev
                   device_addr[2], device_addr[3], device_addr[4], device_addr[5] );
         IoSetDevicePropertyData( device->device_obj, (DEVPROPKEY *)&PKEY_Devices_Aep_DeviceAddress, LOCALE_NEUTRAL, 0,
                                  DEVPROP_TYPE_STRING, sizeof( addr_str ), addr_str );
+    }
+    if (device->bthle_symlink_name.Buffer)
+        IoSetDevicePropertyData( device->device_obj, (DEVPROPKEY *)&PKEY_Devices_Aep_ProtocolId, LOCALE_NEUTRAL, 0,
+                                 DEVPROP_TYPE_GUID, sizeof( bluetooth_protocol_id ), (void *)&bluetooth_protocol_id );
+    if (mask & WINEBLUETOOTH_DEVICE_PROPERTY_NAME)
+    {
+        WCHAR name[BLUETOOTH_MAX_NAME_SIZE];
+        int len = MultiByteToWideChar( CP_UTF8, 0, props->name, -1, name, ARRAY_SIZE(name) );
+
+        if (len)
+            IoSetDevicePropertyData( device->device_obj, &DEVPKEY_Device_FriendlyName, LOCALE_NEUTRAL, 0,
+                                     DEVPROP_TYPE_STRING, len * sizeof(WCHAR), name );
+    }
+    if (mask & WINEBLUETOOTH_DEVICE_PROPERTY_PAIRED)
+    {
+        DEVPROP_BOOLEAN paired = props->paired ? DEVPROP_TRUE : DEVPROP_FALSE;
+        IoSetDevicePropertyData( device->device_obj, (DEVPROPKEY *)&PKEY_Devices_Aep_IsPaired, LOCALE_NEUTRAL, 0,
+                                 DEVPROP_TYPE_BOOLEAN, sizeof(paired), &paired );
+    }
+    if (mask & WINEBLUETOOTH_DEVICE_PROPERTY_CONNECTED)
+    {
+        DEVPROP_BOOLEAN connected = props->connected ? DEVPROP_TRUE : DEVPROP_FALSE;
+        IoSetDevicePropertyData( device->device_obj, (DEVPROPKEY *)&PKEY_Devices_Aep_IsConnected, LOCALE_NEUTRAL, 0,
+                                 DEVPROP_TYPE_BOOLEAN, sizeof(connected), &connected );
     }
     if (mask & WINEBLUETOOTH_DEVICE_PROPERTY_CLASS)
          IoSetDevicePropertyData( device->device_obj, &DEVPKEY_Bluetooth_ClassOfDevice, LOCALE_NEUTRAL, 0,

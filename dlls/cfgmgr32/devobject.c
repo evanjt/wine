@@ -18,9 +18,13 @@
  */
 
 #include "cfgmgr32_private.h"
+#include "initguid.h"
 #include "devpkey.h"
+#include "propkey.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(setupapi);
+
+static const GUID bluetooth_protocol_id = {0xbb7bb05e, 0x5972, 0x42b5, {0x94, 0xfc, 0x76, 0xea, 0xa7, 0x08, 0x4d, 0x49}};
 
 static int devproperty_compare( const void *p1, const void *p2 )
 {
@@ -456,6 +460,71 @@ static LSTATUS enum_dev_objects_device_interface( HKEY hkey, const void *object,
     return err;
 }
 
+static LSTATUS enum_dev_objects_aep( HKEY hkey, const void *object, const WCHAR *name, UINT name_len, void *context )
+{
+    /* shortcut: expose only properties backed by winebth.sys, add more when the driver has authoritative values. */
+    static const DEVPROPKEY keys[] = {
+        {{0x3b2ce006, 0x5e61, 0x4fde, {0xba, 0xb8, 0x9b, 0x8a, 0xac, 0x9b, 0x26, 0xdf}}, 8},
+        {{0x3b2ce006, 0x5e61, 0x4fde, {0xba, 0xb8, 0x9b, 0x8a, 0xac, 0x9b, 0x26, 0xdf}}, 5},
+        {{0xa35996ab, 0x11cf, 0x4935, {0x8b, 0x61, 0xa6, 0x76, 0x10, 0x81, 0xec, 0xdf}}, 12},
+        {{0xa35996ab, 0x11cf, 0x4935, {0x8b, 0x61, 0xa6, 0x76, 0x10, 0x81, 0xec, 0xdf}}, 16},
+        {{0xa35996ab, 0x11cf, 0x4935, {0x8b, 0x61, 0xa6, 0x76, 0x10, 0x81, 0xec, 0xdf}}, 7},
+        DEVPKEY_Device_FriendlyName,
+        {{0xb725f130, 0x47ef, 0x101a, {0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac}}, 10},
+    };
+    struct enum_dev_object_params *params = context;
+    DEVPROPERTY *properties = NULL;
+    const DEVPROPERTY *aep_id;
+    const DEVPROPERTY *protocol, *address;
+    WCHAR *id;
+    ULONG properties_len = 0;
+    BOOL matches;
+    LSTATUS err;
+
+    if (!hkey) return ERROR_SUCCESS;
+    if ((err = get_device_object_properties( hkey, name, keys, ARRAY_SIZE(keys), &properties_len, &properties ))) return err;
+    qsort( properties, properties_len, sizeof(*properties), devproperty_compare );
+    aep_id = DevFindProperty( (const DEVPROPKEY *)&PKEY_Devices_Aep_AepId, DEVPROP_STORE_SYSTEM, NULL,
+                              properties_len, properties );
+    if (!aep_id || aep_id->Type != DEVPROP_TYPE_STRING)
+    {
+        DevFreeObjectProperties( properties_len, properties );
+        return ERROR_SUCCESS;
+    }
+    protocol = DevFindProperty( (DEVPROPKEY *)&PKEY_Devices_Aep_ProtocolId, DEVPROP_STORE_SYSTEM, NULL,
+                                properties_len, properties );
+    address = DevFindProperty( (DEVPROPKEY *)&PKEY_Devices_Aep_DeviceAddress, DEVPROP_STORE_SYSTEM, NULL,
+                               properties_len, properties );
+    if (protocol && protocol->Type == DEVPROP_TYPE_GUID &&
+        IsEqualGUID( protocol->Buffer, &bluetooth_protocol_id ) &&
+        (!address || address->Type != DEVPROP_TYPE_STRING ||
+         wcslen( aep_id->Buffer ) < wcslen( address->Buffer ) ||
+         wcsicmp( (WCHAR *)aep_id->Buffer + wcslen( aep_id->Buffer ) - wcslen( address->Buffer ),
+                  address->Buffer )))
+    {
+        DevFreeObjectProperties( properties_len, properties );
+        return ERROR_SUCCESS;
+    }
+    if (!(id = wcsdup( aep_id->Buffer )))
+    {
+        DevFreeObjectProperties( properties_len, properties );
+        return ERROR_OUTOFMEMORY;
+    }
+    matches = devprop_filter_matches_properties( properties, properties_len, DEVPROP_OPERATOR_AND_OPEN,
+                                                 params->filters, params->filters_end );
+    if (!matches)
+    {
+        free( id );
+        DevFreeObjectProperties( properties_len, properties );
+        return ERROR_SUCCESS;
+    }
+    if (!params->all_props) select_properties( params->props, params->props_len, &properties, &properties_len );
+    err = params->callback( DevObjectTypeAEP, id, &properties_len, &properties, params->context );
+    free( id );
+    DevFreeObjectProperties( properties_len, properties );
+    return err;
+}
+
 static LSTATUS enum_dev_objects( DEV_OBJECT_TYPE type, const DEVPROPCOMPKEY *props, ULONG props_len, BOOL all_props,
                                  const DEVPROP_FILTER_EXPRESSION *filters, const DEVPROP_FILTER_EXPRESSION *filters_end,
                                  enum_device_object_cb callback, void *context )
@@ -478,10 +547,12 @@ static LSTATUS enum_dev_objects( DEV_OBJECT_TYPE type, const DEVPROPCOMPKEY *pro
     case DevObjectTypeDeviceInterfaceDisplay:
         return enum_device_interfaces( TRUE, enum_dev_objects_device_interface, &params );
 
+    case DevObjectTypeAEP:
+        return enum_device_nodes( enum_dev_objects_aep, &params );
+
     case DevObjectTypeDeviceContainer:
     case DevObjectTypeDevice:
     case DevObjectTypeDeviceInterfaceClass:
-    case DevObjectTypeAEP:
     case DevObjectTypeAEPContainer:
     case DevObjectTypeDeviceInstallerClass:
     case DevObjectTypeDeviceContainerDisplay:
@@ -595,7 +666,8 @@ struct device_query_context
     ULONG flags;
     ULONG prop_keys_len;
     DEVPROPCOMPKEY *prop_keys;
-    BOOL filters;
+    ULONG filters_len;
+    DEVPROP_FILTER_EXPRESSION *filters;
 
     CRITICAL_SECTION cs;
     PDEV_QUERY_RESULT_CALLBACK callback;
@@ -650,7 +722,8 @@ static LSTATUS device_query_context_add_object( DEV_OBJECT_TYPE type, const WCHA
 }
 
 static HRESULT device_query_context_create( struct device_query_context **query, DEV_OBJECT_TYPE type, ULONG flags,
-                                            ULONG props_len, const DEVPROPCOMPKEY *props,
+                                            ULONG props_len, const DEVPROPCOMPKEY *props, ULONG filters_len,
+                                            const DEVPROP_FILTER_EXPRESSION *filters,
                                             PDEV_QUERY_RESULT_CALLBACK callback, void *user_data )
 {
     struct device_query_context *ctx;
@@ -680,6 +753,28 @@ static HRESULT device_query_context_create( struct device_query_context **query,
         ctx->prop_keys[i].Key = props[i].Key;
         ctx->prop_keys[i].Store = props[i].Store;
     }
+    if (filters_len && !(ctx->filters = calloc( filters_len, sizeof(*filters) )))
+    {
+        free( ctx->prop_keys );
+        if (ctx->closed) CloseHandle( ctx->closed );
+        free( ctx );
+        return E_OUTOFMEMORY;
+    }
+    ctx->filters_len = filters_len;
+    for (i = 0; i < filters_len; i++)
+    {
+        ctx->filters[i] = filters[i];
+        ctx->filters[i].Property.CompKey.LocaleName = NULL;
+        ctx->filters[i].Property.Buffer = NULL;
+        if (filters[i].Property.CompKey.LocaleName &&
+            !(ctx->filters[i].Property.CompKey.LocaleName = wcsdup( filters[i].Property.CompKey.LocaleName ))) goto filter_error;
+        if (filters[i].Property.BufferSize)
+        {
+            if (!filters[i].Property.Buffer) goto filter_error;
+            if (!(ctx->filters[i].Property.Buffer = malloc( filters[i].Property.BufferSize ))) goto filter_error;
+            memcpy( ctx->filters[i].Property.Buffer, filters[i].Property.Buffer, filters[i].Property.BufferSize );
+        }
+    }
     InitializeCriticalSectionEx( &ctx->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     ctx->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": device_query_context.cs");
     ctx->type = type;
@@ -691,6 +786,18 @@ static HRESULT device_query_context_create( struct device_query_context **query,
 
     *query = ctx;
     return S_OK;
+
+filter_error:
+    for (ULONG j = 0; j <= i; j++)
+    {
+        free( (void *)ctx->filters[j].Property.CompKey.LocaleName );
+        free( ctx->filters[j].Property.Buffer );
+    }
+    free( ctx->filters );
+    free( ctx->prop_keys );
+    if (ctx->closed) CloseHandle( ctx->closed );
+    free( ctx );
+    return E_OUTOFMEMORY;
 }
 
 static void device_query_context_addref( struct device_query_context *ctx )
@@ -710,6 +817,12 @@ static void device_query_context_release( struct device_query_context *ctx )
     if (!InterlockedDecrement( &ctx->ref ))
     {
         free( ctx->prop_keys );
+        for (ULONG i = 0; i < ctx->filters_len; i++)
+        {
+            free( (void *)ctx->filters[i].Property.CompKey.LocaleName );
+            free( ctx->filters[i].Property.Buffer );
+        }
+        free( ctx->filters );
         ctx->cs.DebugInfo->Spare[0] = 0;
         DeleteCriticalSection( &ctx->cs );
         if (ctx->closed) CloseHandle( ctx->closed );
@@ -907,9 +1020,9 @@ static void CALLBACK device_query_enum_objects_async( TP_CALLBACK_INSTANCE *inst
     LSTATUS err = ERROR_SUCCESS;
     BOOL success;
 
-    if (!ctx->filters)
-        err = enum_dev_objects( ctx->type, ctx->prop_keys, ctx->prop_keys_len, !!(ctx->flags & DevQueryFlagAllProperties),
-                               0, NULL, device_query_context_add_object, ctx );
+    err = enum_dev_objects( ctx->type, ctx->prop_keys, ctx->prop_keys_len, !!(ctx->flags & DevQueryFlagAllProperties),
+                            ctx->filters, ctx->filters ? ctx->filters + ctx->filters_len : NULL,
+                            device_query_context_add_object, ctx );
 
     EnterCriticalSection( &ctx->cs );
     if (ctx->state == DevQueryStateClosed)
@@ -920,7 +1033,7 @@ static void CALLBACK device_query_enum_objects_async( TP_CALLBACK_INSTANCE *inst
     case ERROR_SUCCESS:
         ctx->state = DevQueryStateEnumCompleted;
         success = TrySubmitThreadpoolCallback( device_query_context_notify_enum_completed_async, ctx, NULL );
-        if (ctx->filters || !(ctx->flags & DevQueryFlagUpdateResults))
+        if (ctx->filters_len || !(ctx->flags & DevQueryFlagUpdateResults))
             break;
         switch (ctx->type)
         {
@@ -1000,16 +1113,13 @@ HRESULT WINAPI DevCreateObjectQueryEx( DEV_OBJECT_TYPE type, ULONG flags, ULONG 
         || (props_len && (flags & DevQueryFlagAllProperties))
         || (filters && !devprop_filters_validate( filters, filters + filters_len )))
         return E_INVALIDARG;
-    if (filters)
-        FIXME( "Query filters are not supported!\n" );
     if (params)
         FIXME( "Query parameters are not supported!\n" );
 
-    hr = device_query_context_create( &ctx, type, flags, props_len, props, callback, user_data );
+    hr = device_query_context_create( &ctx, type, flags, props_len, props, filters_len, filters, callback, user_data );
     if (FAILED( hr ))
         return hr;
 
-    ctx->filters = !!filters;
     device_query_context_addref( ctx );
     if (!TrySubmitThreadpoolCallback( device_query_enum_objects_async, ctx, NULL ))
         hr = HRESULT_FROM_WIN32( GetLastError() );
