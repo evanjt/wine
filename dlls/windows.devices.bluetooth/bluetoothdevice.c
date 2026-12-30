@@ -929,6 +929,7 @@ static HRESULT ble_device_get_services_async( IUnknown *invoker, IUnknown *param
     GUID uuid, *filter = NULL;
     HRESULT hr;
 
+    if (!called_async) return STATUS_PENDING;
     if (param)
     {
         IPropertyValue *value;
@@ -1091,6 +1092,46 @@ static HRESULT ble_device_create( IBluetoothLEDevice **device, const WCHAR *id, 
     return S_OK;
 }
 
+static BOOL parse_bluetoothle_address( const WCHAR *str, UINT64 *addr )
+{
+    UINT64 value = 0;
+    UINT i;
+
+    for (i = 0; i < 6; i++)
+    {
+        WCHAR hi = str[i * 3], lo = str[i * 3 + 1];
+        UINT byte;
+
+        if (hi >= '0' && hi <= '9') byte = hi - '0';
+        else if ((hi | 0x20) >= 'a' && (hi | 0x20) <= 'f') byte = (hi | 0x20) - 'a' + 10;
+        else return FALSE;
+        byte <<= 4;
+        if (lo >= '0' && lo <= '9') byte |= lo - '0';
+        else if ((lo | 0x20) >= 'a' && (lo | 0x20) <= 'f') byte |= (lo | 0x20) - 'a' + 10;
+        else return FALSE;
+        if (i < 5 && str[i * 3 + 2] != ':') return FALSE;
+        value = (value << 8) | byte;
+    }
+    if (addr) *addr = value;
+    return TRUE;
+}
+
+static BOOL parse_bluetoothle_device_id( HSTRING id, UINT64 *addr )
+{
+    static const WCHAR prefix[] = L"BluetoothLE#BluetoothLE#";
+    UINT32 len;
+    const WCHAR *str = WindowsGetStringRawBuffer( id, &len );
+    const WCHAR *adapter;
+    const WCHAR *address;
+
+    if (!str || len != ARRAY_SIZE( prefix ) - 1 + 35 || wcsncmp( str, prefix, ARRAY_SIZE( prefix ) - 1 ))
+        return FALSE;
+    adapter = str + ARRAY_SIZE( prefix ) - 1;
+    address = adapter + 18;
+    return adapter[17] == '-' && parse_bluetoothle_address( adapter, NULL ) &&
+           parse_bluetoothle_address( address, addr );
+}
+
 /* Look up the driver's device node for an LE address. */
 static BOOL find_le_device( UINT64 addr, WCHAR *path, DWORD path_size )
 {
@@ -1148,6 +1189,7 @@ static HRESULT bluetoothledevice_get_device_async( IUnknown *invoker, IUnknown *
         return hr;
 
     result->vt = VT_NULL;
+    if (!addr) return S_OK;
 
     /* BlueZ forgets unpaired devices soon after scanning stops. Windows scans on demand until the device is
      * heard again, so do the same for a while. */
@@ -1273,10 +1315,19 @@ static const struct IActivationFactoryVtbl ble_device_factory_vtbl =
 
 DEFINE_IINSPECTABLE( bluetoothledevice_statics, IBluetoothLEDeviceStatics, struct bluetoothledevice_statics, IActivationFactory_iface );
 
+static HRESULT WINAPI bluetoothledevice_statics_FromBluetoothAddressAsync( IBluetoothLEDeviceStatics *iface,
+                                                                           UINT64 addr,
+                                                                           IAsyncOperation_BluetoothLEDevice **async_op );
+
 static HRESULT WINAPI bluetoothledevice_statics_FromIdAsync( IBluetoothLEDeviceStatics *iface, HSTRING id, IAsyncOperation_BluetoothLEDevice **async_op )
 {
-    FIXME( "(%p, %s, %p): stub!\n", iface, debugstr_hstring( id ), async_op );
-    return E_NOTIMPL;
+    UINT64 addr;
+
+    TRACE( "(%p, %s, %p)\n", iface, debugstr_hstring( id ), async_op );
+    if (!async_op) return E_POINTER;
+    *async_op = NULL;
+    if (!parse_bluetoothle_device_id( id, &addr )) return E_INVALIDARG;
+    return bluetoothledevice_statics_FromBluetoothAddressAsync( iface, addr, async_op );
 }
 
 static HRESULT WINAPI bluetoothledevice_statics_FromBluetoothAddressAsync( IBluetoothLEDeviceStatics *iface,

@@ -1914,6 +1914,194 @@ static void test_DevGetObjects( void )
     }
 }
 
+static BOOL set_test_device_property( HKEY device, const WCHAR *key_path, DEVPROPTYPE type, const void *value, DWORD size )
+{
+    HKEY key;
+    BOOL ret = FALSE;
+
+    if (!RegCreateKeyExW( device, key_path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL ))
+    {
+        ret = !RegSetValueExW( key, NULL, 0, type, value, size );
+        RegCloseKey( key );
+    }
+    return ret;
+}
+
+struct aep_query_test_data
+{
+    HANDLE enum_completed;
+    HANDLE closed;
+    const WCHAR *expected_id;
+    BOOL found;
+};
+
+static void WINAPI aep_query_test_callback( HDEVQUERY query, void *user_data, const DEV_QUERY_RESULT_ACTION_DATA *action_data )
+{
+    struct aep_query_test_data *data = user_data;
+
+    if (action_data->Action == DevQueryResultAdd &&
+        !wcscmp( action_data->Data.DeviceObject.pszObjectId, data->expected_id ))
+        data->found = TRUE;
+    else if (action_data->Action == DevQueryResultStateChange)
+    {
+        if (action_data->Data.State == DevQueryStateEnumCompleted) SetEvent( data->enum_completed );
+        else if (action_data->Data.State == DevQueryStateClosed) SetEvent( data->closed );
+    }
+}
+
+static void test_DevGetAepObjects( void )
+{
+    static const WCHAR fixture_root[] = L"SYSTEM\\CurrentControlSet\\Enum\\WINE_AEP_TEST";
+    static const WCHAR instance_path[] = L"SYSTEM\\CurrentControlSet\\Enum\\WINE_AEP_TEST\\Device\\0000";
+    static const WCHAR aep_id[] = L"BluetoothLE#BluetoothLE#AEP_TEST_01-01:23:45:67:89:ab";
+    static const WCHAR address[] = L"01:23:45:67:89:ab";
+    static const WCHAR wrong_id[] = L"BluetoothLE#BluetoothLE#AEP_TEST_ABSENT";
+    static const WCHAR invalid_id[] = L"BluetoothLE#BluetoothLE#AEP_TEST_TRUNCATED";
+    static const WCHAR aep_id_key[] = L"Properties\\{3B2CE006-5E61-4FDE-BAB8-9B8AAC9B26DF}\\0008";
+    static const WCHAR protocol_key[] = L"Properties\\{3B2CE006-5E61-4FDE-BAB8-9B8AAC9B26DF}\\0005";
+    static const WCHAR address_key[] = L"Properties\\{A35996AB-11CF-4935-8B61-A6761081ECDF}\\000C";
+    static const WCHAR friendly_key[] = L"Properties\\{A45C254E-DF1C-4EFD-8020-67D146A850E0}\\000E";
+    GUID bluetooth_protocol = {0xbb7bb05e, 0x5972, 0x42b5, {0x94, 0xfc, 0x76, 0xea, 0xa7, 0x08, 0x4d, 0x49}};
+    GUID other_protocol = {0xdeadbeef, 0x0000, 0x0000, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
+    DEVPROP_BOOLEAN paired = DEVPROP_TRUE, connected = DEVPROP_FALSE;
+    DEVPROPCOMPKEY props[6] = {0};
+    DEVPROP_FILTER_EXPRESSION filter = { DEVPROP_OPERATOR_EQUALS };
+    const DEV_OBJECT *objects = NULL;
+    const DEVPROPERTY *found;
+    HKEY device;
+    HKEY invalid_device;
+    struct aep_query_test_data query_data = {0};
+    HDEVQUERY query;
+    ULONG len = 0, i;
+    DWORD wait;
+    BOOL fixture_found = FALSE;
+    BOOL invalid_fixture_found = FALSE;
+    HRESULT hr;
+
+    props[0].Key = *(DEVPROPKEY *)&PKEY_Devices_Aep_DeviceAddress;
+    props[1].Key = *(DEVPROPKEY *)&PKEY_Devices_Aep_IsPaired;
+    props[2].Key = *(DEVPROPKEY *)&PKEY_Devices_Aep_IsConnected;
+    props[3].Key = *(DEVPROPKEY *)&PKEY_Devices_Aep_Bluetooth_Le_IsConnectable;
+    props[4].Key = DEVPKEY_Device_FriendlyName;
+    props[5].Key = *(DEVPROPKEY *)&PKEY_ItemNameDisplay;
+    for (i = 0; i < ARRAY_SIZE(props); i++) props[i].Store = DEVPROP_STORE_SYSTEM;
+
+    if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, instance_path, 0, NULL, 0, KEY_SET_VALUE, NULL, &device, NULL ))
+    {
+        win_skip( "unable to create synthetic AEP devnode fixture\n" );
+        return;
+    }
+    ok( set_test_device_property( device, aep_id_key, DEVPROP_TYPE_STRING, aep_id, sizeof(aep_id) ),
+        "failed to set AEP ID\n" );
+    ok( set_test_device_property( device, protocol_key, DEVPROP_TYPE_GUID, &bluetooth_protocol, sizeof(bluetooth_protocol) ),
+        "failed to set AEP protocol ID\n" );
+    ok( set_test_device_property( device, address_key, DEVPROP_TYPE_STRING, address, sizeof(address) ),
+        "failed to set AEP address\n" );
+    ok( set_test_device_property( device, friendly_key, DEVPROP_TYPE_STRING, L"Synthetic BLE", sizeof(L"Synthetic BLE") ),
+        "failed to set AEP name\n" );
+    ok( set_test_device_property( device, L"Properties\\{A35996AB-11CF-4935-8B61-A6761081ECDF}\\0010",
+                                  DEVPROP_TYPE_BOOLEAN, &paired, sizeof(paired) ), "failed to set paired state\n" );
+    ok( set_test_device_property( device, L"Properties\\{A35996AB-11CF-4935-8B61-A6761081ECDF}\\0007",
+                                  DEVPROP_TYPE_BOOLEAN, &connected, sizeof(connected) ), "failed to set connected state\n" );
+    RegCloseKey( device );
+
+    if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\WINE_AEP_TEST\\Device\\0001",
+                          0, NULL, 0, KEY_SET_VALUE, NULL, &invalid_device, NULL ))
+    {
+        ok( set_test_device_property( invalid_device, aep_id_key, DEVPROP_TYPE_STRING, invalid_id, sizeof(invalid_id) ),
+            "failed to set truncated AEP ID\n" );
+        ok( set_test_device_property( invalid_device, protocol_key, DEVPROP_TYPE_GUID, &bluetooth_protocol, sizeof(bluetooth_protocol) ),
+            "failed to set truncated AEP protocol ID\n" );
+        ok( set_test_device_property( invalid_device, address_key, DEVPROP_TYPE_STRING, address, sizeof(address) ),
+            "failed to set truncated AEP address\n" );
+        RegCloseKey( invalid_device );
+    }
+
+    filter.Property.CompKey.Key = *(DEVPROPKEY *)&PKEY_Devices_Aep_ProtocolId;
+    filter.Property.CompKey.Store = DEVPROP_STORE_SYSTEM;
+    filter.Property.Type = DEVPROP_TYPE_GUID;
+    filter.Property.Buffer = &bluetooth_protocol;
+    filter.Property.BufferSize = sizeof(bluetooth_protocol);
+    hr = pDevGetObjects( DevObjectTypeAEP, DevQueryFlagNone, ARRAY_SIZE(props), props, 1, &filter, &len, &objects );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    for (i = 0; i < len; i++)
+    {
+        if (!wcscmp( objects[i].pszObjectId, invalid_id )) invalid_fixture_found = TRUE;
+        if (wcscmp( objects[i].pszObjectId, aep_id )) continue;
+        fixture_found = TRUE;
+        ok( objects[i].ObjectType == DevObjectTypeAEP, "got object type %u\n", objects[i].ObjectType );
+        found = pDevFindProperty( (DEVPROPKEY *)&PKEY_Devices_Aep_DeviceAddress, DEVPROP_STORE_SYSTEM, NULL,
+                                  objects[i].cPropertyCount, objects[i].pProperties );
+        ok( found && found->Type == DEVPROP_TYPE_STRING && !wcscmp( found->Buffer, address ),
+            "AEP address missing or incorrect\n" );
+        found = pDevFindProperty( (DEVPROPKEY *)&PKEY_Devices_Aep_Bluetooth_Le_IsConnectable, DEVPROP_STORE_SYSTEM, NULL,
+                                  objects[i].cPropertyCount, objects[i].pProperties );
+        ok( !found, "unknown connectability should be omitted\n" );
+        found = pDevFindProperty( (DEVPROPKEY *)&PKEY_Devices_Aep_IsPaired, DEVPROP_STORE_SYSTEM, NULL,
+                                  objects[i].cPropertyCount, objects[i].pProperties );
+        ok( found && found->Type == DEVPROP_TYPE_BOOLEAN && *(DEVPROP_BOOLEAN *)found->Buffer == DEVPROP_TRUE,
+            "paired state missing or incorrect\n" );
+        found = pDevFindProperty( (DEVPROPKEY *)&PKEY_Devices_Aep_IsConnected, DEVPROP_STORE_SYSTEM, NULL,
+                                  objects[i].cPropertyCount, objects[i].pProperties );
+        ok( found && found->Type == DEVPROP_TYPE_BOOLEAN && *(DEVPROP_BOOLEAN *)found->Buffer == DEVPROP_FALSE,
+            "connected state missing or incorrect\n" );
+        found = pDevFindProperty( &DEVPKEY_Device_FriendlyName, DEVPROP_STORE_SYSTEM, NULL,
+                                  objects[i].cPropertyCount, objects[i].pProperties );
+        ok( found && found->Type == DEVPROP_TYPE_STRING && !wcscmp( found->Buffer, L"Synthetic BLE" ),
+            "device name missing or incorrect: %p, type %#lx, value %s\n", found,
+            found ? found->Type : 0, found && found->Buffer ? debugstr_w( found->Buffer ) : "(null)" );
+        found = pDevFindProperty( (DEVPROPKEY *)&PKEY_ItemNameDisplay, DEVPROP_STORE_SYSTEM, NULL,
+                                  objects[i].cPropertyCount, objects[i].pProperties );
+        ok( found && found->Type == DEVPROP_TYPE_STRING && !wcscmp( found->Buffer, L"Synthetic BLE" ),
+            "item name missing or incorrect\n" );
+    }
+    ok( fixture_found, "matching BLE AEP fixture not enumerated\n" );
+    ok( !invalid_fixture_found, "truncated BLE AEP identity was enumerated\n" );
+    pDevFreeObjects( len, objects );
+
+    query_data.expected_id = aep_id;
+    query_data.enum_completed = CreateEventW( NULL, FALSE, FALSE, NULL );
+    query_data.closed = CreateEventW( NULL, FALSE, FALSE, NULL );
+    hr = pDevCreateObjectQuery( DevObjectTypeAEP, DevQueryFlagAsyncClose, ARRAY_SIZE(props), props, 1, &filter,
+                                aep_query_test_callback, &query_data, &query );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    filter.Property.Buffer = &other_protocol;
+    wait = WaitForSingleObject( query_data.enum_completed, 5000 );
+    ok( !wait, "timed out waiting for AEP query enumeration: %lu\n", wait );
+    ok( query_data.found, "filtered async query did not add the matching AEP\n" );
+    pDevCloseObjectQuery( query );
+    wait = WaitForSingleObject( query_data.closed, 1000 );
+    ok( !wait, "timed out waiting for AEP query close: %lu\n", wait );
+    CloseHandle( query_data.enum_completed );
+    CloseHandle( query_data.closed );
+
+    filter.Property.CompKey.Key = *(DEVPROPKEY *)&PKEY_Devices_Aep_ProtocolId;
+    filter.Property.Type = DEVPROP_TYPE_GUID;
+    filter.Property.Buffer = &other_protocol;
+    filter.Property.BufferSize = sizeof(other_protocol);
+    len = 0;
+    objects = NULL;
+    hr = pDevGetObjects( DevObjectTypeAEP, DevQueryFlagNone, 0, NULL, 1, &filter, &len, &objects );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    fixture_found = FALSE;
+    for (i = 0; i < len; i++)
+        if (!wcscmp( objects[i].pszObjectId, aep_id )) fixture_found = TRUE;
+    ok( !fixture_found, "non-matching BLE protocol returned the fixture\n" );
+    pDevFreeObjects( len, objects );
+
+    filter.Property.CompKey.Key = *(DEVPROPKEY *)&PKEY_Devices_Aep_AepId;
+    filter.Property.Type = DEVPROP_TYPE_STRING;
+    filter.Property.Buffer = (void *)wrong_id;
+    filter.Property.BufferSize = sizeof(wrong_id);
+    len = 0;
+    objects = NULL;
+    hr = pDevGetObjects( DevObjectTypeAEP, DevQueryFlagNone, 0, NULL, 1, &filter, &len, &objects );
+    ok( hr == S_OK, "got hr %#lx\n", hr );
+    ok( !len && !objects, "unexpected results for an empty AEP match\n" );
+    pDevFreeObjects( len, objects );
+    RegDeleteTreeW( HKEY_LOCAL_MACHINE, fixture_root );
+}
+
 struct query_callback_data
 {
     int line;
@@ -4147,6 +4335,7 @@ START_TEST(cfgmgr32)
     test_CM_Get_DevNode_Property();
     test_CM_Get_DevNode_Property_Keys();
     test_DevGetObjects();
+    test_DevGetAepObjects();
     test_DevCreateObjectQuery();
     test_DevGetObjectProperties_invalid();
     test_DevFindProperty_invalid();

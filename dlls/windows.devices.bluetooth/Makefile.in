@@ -1,5 +1,5 @@
 MODULE  = windows.devices.bluetooth.dll
-IMPORTS = bluetoothapis combase setupapi cfgmgr32
+IMPORTS = bluetoothapis combase setupapi cfgmgr32 uuid
 
 SOURCES = \
 	advertisement.c \
@@ -11,4 +11,5 @@ SOURCES = \
 	gatt.c \
 	main.c \
 	pairing.c \
-	vector.c
+	vector.c \
+	weakref.c

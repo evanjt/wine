@@ -1,5 +1,5 @@
 TESTDLL = windows.devices.enumeration.dll
-IMPORTS = cfgmgr32 combase propsys uuid
+IMPORTS = advapi32 cfgmgr32 combase propsys uuid
 
 SOURCES = \
 	devices.c

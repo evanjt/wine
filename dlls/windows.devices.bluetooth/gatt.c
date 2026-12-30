@@ -19,6 +19,7 @@
  */
 
 #include "private.h"
+#include "weakref.h"
 #include "bthledef.h"
 #include "bluetoothleapis.h"
 #include "winioctl.h"
@@ -31,6 +32,9 @@
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL( bluetooth );
+
+const GUID IID_IWeakReference = {0x00000037, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+const GUID IID_IWeakReferenceSource = {0x00000038, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
 
 /* --- Shared helpers --- */
 
@@ -1803,6 +1807,7 @@ static HRESULT gatt_service_get_characteristics_async( IUnknown *invoker, IUnkno
     GUID uuid, *filter = NULL;
     HRESULT hr;
 
+    if (!called_async) return STATUS_PENDING;
     if (param)
     {
         if (FAILED((hr = unbox_guid( param, &uuid )))) return hr;
@@ -1976,7 +1981,7 @@ struct gatt_characteristic
     IGattCharacteristic2 IGattCharacteristic2_iface;
     IGattCharacteristic3 IGattCharacteristic3_iface;
     IClosable IClosable_iface;
-    LONG ref;
+    struct weak_reference_source weak_reference_source;
     struct gatt_service *service;
     BTH_LE_GATT_CHARACTERISTIC chrc;
     GattProtectionLevel protection_level;
@@ -2084,6 +2089,12 @@ static HRESULT WINAPI gatt_characteristic_QueryInterface( IGattCharacteristic *i
         *out = &impl->IClosable_iface;
         return S_OK;
     }
+    if (IsEqualGUID( iid, &IID_IWeakReferenceSource ))
+    {
+        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+        IWeakReferenceSource_AddRef( *out );
+        return S_OK;
+    }
     *out = NULL;
     FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
     return E_NOINTERFACE;
@@ -2092,13 +2103,13 @@ static HRESULT WINAPI gatt_characteristic_QueryInterface( IGattCharacteristic *i
 static ULONG WINAPI gatt_characteristic_AddRef( IGattCharacteristic *iface )
 {
     struct gatt_characteristic *impl = impl_from_IGattCharacteristic( iface );
-    return InterlockedIncrement( &impl->ref );
+    return weak_reference_strong_add_ref( &impl->weak_reference_source );
 }
 
 static ULONG WINAPI gatt_characteristic_Release( IGattCharacteristic *iface )
 {
     struct gatt_characteristic *impl = impl_from_IGattCharacteristic( iface );
-    ULONG ref = InterlockedDecrement( &impl->ref );
+    ULONG ref = weak_reference_strong_release( &impl->weak_reference_source );
 
     TRACE( "(%p)\n", iface );
 
@@ -2475,6 +2486,7 @@ static HRESULT gatt_characteristic_get_descriptors_async( IUnknown *invoker, IUn
     GUID uuid, *filter = NULL;
     HRESULT hr;
 
+    if (!called_async) return STATUS_PENDING;
     if (param)
     {
         if (FAILED((hr = unbox_guid( param, &uuid )))) return hr;
@@ -2619,6 +2631,7 @@ static HRESULT gatt_characteristic_read_async( IUnknown *invoker, IUnknown *para
     GattCommunicationStatus status;
     HRESULT hr;
 
+    if (!called_async) return STATUS_PENDING;
     if (param) unbox_uint32( param, &mode );
     hr = gatt_characteristic_read( impl, mode == BluetoothCacheMode_Cached ? BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_CACHE
                                                                            : BLUETOOTH_GATT_FLAG_FORCE_READ_FROM_DEVICE, &buffer );
@@ -2729,6 +2742,7 @@ static HRESULT gatt_characteristic_write_async( IUnknown *invoker, IUnknown *par
     GattCommunicationStatus status;
     BYTE protocol_error = 0;
 
+    if (!called_async) return STATUS_PENDING;
     status = gatt_characteristic_perform_write( impl, request, &protocol_error );
     if (request->with_result)
     {
@@ -3052,13 +3066,19 @@ static HRESULT gatt_characteristic_create( struct gatt_service *service, const B
                                            IGattCharacteristic **out )
 {
     struct gatt_characteristic *impl;
+    HRESULT hr;
 
     if (!(impl = calloc( 1, sizeof( *impl ) ))) return E_OUTOFMEMORY;
     impl->IGattCharacteristic_iface.lpVtbl = &gatt_characteristic_vtbl;
     impl->IGattCharacteristic2_iface.lpVtbl = &gatt_characteristic2_vtbl;
     impl->IGattCharacteristic3_iface.lpVtbl = &gatt_characteristic3_vtbl;
     impl->IClosable_iface.lpVtbl = &gatt_characteristic_closable_vtbl;
-    impl->ref = 1;
+    if (FAILED(hr = weak_reference_source_init( &impl->weak_reference_source,
+                                                (IUnknown *)&impl->IGattCharacteristic_iface )))
+    {
+        free( impl );
+        return hr;
+    }
     impl->chrc = *chrc;
     impl->service = service;
     IGattDeviceService_AddRef( &service->IGattDeviceService_iface );

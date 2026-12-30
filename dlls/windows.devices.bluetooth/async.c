@@ -338,8 +338,12 @@ static const struct IAsyncInfoVtbl async_info_vtbl =
 static void CALLBACK async_info_callback( TP_CALLBACK_INSTANCE *instance, void *iface, TP_WORK *work )
 {
     struct async_info *impl = impl_from_IAsyncInfoImpl( iface );
+    HRESULT hr;
 
+    hr = CoInitializeEx( NULL, COINIT_MULTITHREADED );
+    if (FAILED( hr ) && hr != RPC_E_CHANGED_MODE) WARN( "CoInitializeEx failed: %#lx\n", hr );
     async_info_complete( impl, TRUE );
+    if (SUCCEEDED( hr )) CoUninitialize();
 }
 
 static HRESULT async_info_create( IUnknown *invoker, IUnknown *param, async_operation_callback callback,

@@ -3112,6 +3112,7 @@ static void test_PropertySystem(void)
         {&PKEY_Devices_ClassGuid, L"System.Devices.ClassGuid", VT_CLSID, TYPE_E_ELEMENTNOTFOUND /* <= Win8 */},
         {&PKEY_Devices_ModelName, L"System.Devices.ModelName", VT_LPWSTR},
         {&PKEY_Devices_Manufacturer, L"System.Devices.Manufacturer", VT_LPWSTR},
+        {&PKEY_Devices_Aep_Bluetooth_Le_IsConnectable, L"System.Devices.Aep.Bluetooth.Le.IsConnectable", VT_BOOL},
     };
     IPropertySystem *system;
     HRESULT hr;

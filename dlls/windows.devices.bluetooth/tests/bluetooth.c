@@ -584,7 +584,10 @@ static void test_IBluetoothLEDevice( int line, IBluetoothLEDevice *device, UINT6
 static void test_BluetoothLEDeviceStatics( void )
 {
     static const WCHAR *class_name = RuntimeClass_Windows_Devices_Bluetooth_BluetoothLEDevice;
+    static const WCHAR invalid_id_text[] = L"BluetoothLE#BluetoothLE#invalid-id";
     IAsyncOperation_BluetoothLEDevice *async_op;
+    IBluetoothLEDevice *id_device;
+    HSTRING invalid_id;
     SP_DEVICE_INTERFACE_DATA iface_data;
     IBluetoothLEDeviceStatics *statics;
     IActivationFactory *factory;
@@ -611,6 +614,13 @@ static void test_BluetoothLEDeviceStatics( void )
     ok( hr == S_OK, "got hr %#lx.\n", hr );
     IActivationFactory_Release( factory );
 
+    WindowsCreateString( invalid_id_text, wcslen( invalid_id_text ), &invalid_id );
+    async_op = NULL;
+    hr = IBluetoothLEDeviceStatics_FromIdAsync( statics, invalid_id, &async_op );
+    ok( hr == E_INVALIDARG, "got hr %#lx.\n", hr );
+    ok( !async_op, "got async operation %p\n", async_op );
+    WindowsDeleteString( invalid_id );
+
     str = NULL;
     hr = IBluetoothLEDeviceStatics_GetDeviceSelector( statics, &str );
     todo_wine ok( hr == S_OK, "got hr %#lx.\n", hr );
@@ -635,7 +645,8 @@ static void test_BluetoothLEDeviceStatics( void )
     {
         IVectorView_GattDeviceService *services;
         SP_DEVINFO_DATA devinfo_data;
-        WCHAR addr_str[13];
+        WCHAR addr_str[13], device_id[ARRAY_SIZE(L"BluetoothLE#BluetoothLE#00:00:00:00:00:00-00:00:00:00:00:00")];
+        HSTRING device_id_string;
         UINT32 i, len = 0;
         DEVPROPTYPE type;
         UINT64 addr = 0;
@@ -660,6 +671,20 @@ static void test_BluetoothLEDeviceStatics( void )
         IAsyncOperation_BluetoothLEDevice_Release( async_op );
 
         test_IBluetoothLEDevice( __LINE__, device, addr );
+        swprintf( device_id, ARRAY_SIZE( device_id ),
+                  L"BluetoothLE#BluetoothLE#00:00:00:00:00:00-%02x:%02x:%02x:%02x:%02x:%02x",
+                  (UINT)(addr >> 40) & 0xff, (UINT)(addr >> 32) & 0xff, (UINT)(addr >> 24) & 0xff,
+                  (UINT)(addr >> 16) & 0xff, (UINT)(addr >> 8) & 0xff, (UINT)addr & 0xff );
+        WindowsCreateString( device_id, wcslen( device_id ), &device_id_string );
+        hr = IBluetoothLEDeviceStatics_FromIdAsync( statics, device_id_string, &async_op );
+        ok( hr == S_OK, "FromIdAsync failed, got hr %#lx.\n", hr );
+        await_bluetoothledevice( __LINE__, async_op );
+        check_bluetoothledevice_async( __LINE__, async_op, 1, Completed, S_OK, FALSE, &id_device );
+        IAsyncOperation_BluetoothLEDevice_Release( async_op );
+        test_IBluetoothLEDevice( __LINE__, id_device, addr );
+        IBluetoothLEDevice_Release( id_device );
+        WindowsDeleteString( device_id_string );
+
         hr = IBluetoothLEDevice_get_GattServices( device, &services );
         ok( hr == S_OK, "got hr %#lx.\n", hr );
         IVectorView_GattDeviceService_get_Size( services, &len );
